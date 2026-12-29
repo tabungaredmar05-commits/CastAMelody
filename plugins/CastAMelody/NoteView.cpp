@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "CastAUI.h"
+#include <set>
 
 namespace
 {
@@ -21,10 +22,14 @@ public:
         follow.setClickingTogglesState (true);
         follow.setToggleState (true, juce::dontSendNotification);
         follow.setColour (juce::TextButton::buttonOnColourId, orange);
+        edit.setClickingTogglesState (true);
+        edit.setColour (juce::TextButton::buttonOnColourId, orange);
+        edit.onClick = [this] { selected.clear(); radius = 0; repaint(); };
+        setWantsKeyboardFocus (true);
         undo.onClick    = [this]
         {
-            if (history.empty() || history.back().size() != processor.take.notes.size()) return;
-            processor.take.notes = history.back();
+            if (history.empty() || history.back().first.size() != processor.take.notes.size()) return;
+            std::tie (processor.take.notes, processor.take.draw) = history.back();
             history.pop_back();
             changed();
         };
@@ -45,11 +50,11 @@ public:
             repaint();
         };
         snap.onClick  = [this] { remember(); for (auto& n : processor.take.notes) n.offset = snapped (n.pitch) - n.pitch; changed(); };
-        reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = n.head = n.tail = 0.0f; changed(); };
+        reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = n.head = n.tail = 0.0f; std::fill (processor.take.draw.begin(), processor.take.draw.end(), 0.0f); changed(); };
         clear.onClick = [this]   // two clicks, so a take is not lost by accident
         {
             if (clear.getButtonText() == "Delete take") { clear.setButtonText ("Click to confirm"); confirmTicks = 90; return; }
-            confirmTicks = 0; dragged = -1; history.clear(); processor.clearTake(); repaint();
+            confirmTicks = 0; dragged = -1; history.clear(); selected.clear(); processor.clearTake(); repaint();
         };
         fit();
         startTimerHz (30);
@@ -63,7 +68,7 @@ public:
         {
             auto line = area.removeFromTop (28);
             const int width = line.getWidth() / 5;
-            for (int i = 0; i < 5 && row * 5 + i < 9; ++i)
+            for (int i = 0; i < 5 && row * 5 + i < 10; ++i)
                 all[(size_t) (row * 5 + i)]->setBounds (line.removeFromLeft (width).reduced (3, 2));
         }
         bar.setBounds (getLocalBounds().removeFromBottom (18).withTrimmedLeft ((int) left).reduced (6, 2));
@@ -128,9 +133,24 @@ public:
             }
             g.setColour (casta::colours::text);
             g.strokePath (curve, juce::PathStrokeType (1.5f));
-            for (const auto& n : take.notes)
-                for (bool atEnd : { false, true })
-                    g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (dotOf (n, atEnd)));
+            if (edit.getToggleState())
+            {
+                for (const auto& n : take.notes)
+                    for (int i : pointsOf (n))
+                    {
+                        g.setColour (selected.count (i) ? juce::Colours::yellow : casta::colours::text);
+                        g.fillEllipse (juce::Rectangle<float> (7.0f, 7.0f).withCentre (pointAt (n, i)));
+                    }
+                g.setColour (casta::colours::text);
+                g.drawRect (lasso, 1.0f);
+                if (radius > 0)
+                    g.drawText ("Soft reach: " + juce::String (radius * 10) + " ms", (int) left + 4, top + 2, 200, 16,
+                                juce::Justification::left);
+            }
+            else
+                for (const auto& n : take.notes)
+                    for (bool atEnd : { false, true })
+                        g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (dotOf (n, atEnd)));
 
             const auto position = processor.playPosition.load();
             if (position >= 0)
@@ -140,7 +160,8 @@ public:
             }
             g.setColour (grey);
             g.drawText (take.sampleRate == processor.getSampleRate()
-                            ? "Drag a note to retune it, or a dot to bend its end. Drag the background to move."
+                            ? edit.getToggleState() ? "Drag points. Shift adds. Drag empty space to box select. Scroll while dragging for soft edit."
+                            : "Drag a note to retune it, or a dot to bend its end. Drag the background to move."
                             : "Sample rate changed: switch back or record again.",
                         (int) left + 4, getHeight() - 36, getWidth(), 16, juce::Justification::left);
         }
@@ -152,7 +173,10 @@ public:
         end = -1;
         panSecond = firstSecond;
         panBottom = bottom;
+        moving = false;
+        lasso = {};
         if (processor.recording) return;
+        if (edit.getToggleState()) { pointDown (e); return; }
         const auto& notes = processor.take.notes;
         float nearest = 9.0f;   // dots win over note bodies
         for (int i = 0; i < (int) notes.size(); ++i)
@@ -179,6 +203,11 @@ public:
     // Snaps to semitones; hold Shift to move freely.
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (edit.getToggleState() && ! e.mods.isMiddleButtonDown() && ! e.mods.isRightButtonDown())
+        {
+            pointDrag (e);
+            return;
+        }
         if (dragged < 0 || dragged >= (int) processor.take.notes.size())
         {
             // Background drag moves the view.
@@ -204,6 +233,14 @@ public:
 
     void mouseUp (const juce::MouseEvent& e) override
     {
+        if (edit.getToggleState())
+        {
+            if (moving && e.mouseWasDraggedSinceMouseDown()) processor.applyEdits();
+            moving = false;
+            lasso = {};
+            repaint();
+            return;
+        }
         if (dragged >= 0 && e.mouseWasDraggedSinceMouseDown())
             processor.applyEdits();
     }
@@ -211,6 +248,15 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         mouseDown (e);
+        if (edit.getToggleState())   // puts the selected points back
+        {
+            if (! moving) return;
+            remember();
+            for (const auto& n : processor.take.notes)
+                spread (n, processor.take.draw, [this] (int i) { return selected.count (i) ? 0.0f : 1.0f; }, true);
+            changed();
+            return;
+        }
         if (dragged < 0) return;
         remember();
         auto& n = processor.take.notes[(size_t) dragged];
@@ -222,6 +268,12 @@ public:
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
+        if (moving && e.mods.isLeftButtonDown())
+        {
+            radius = juce::jlimit (0, 200, radius + (w.deltaY > 0 ? 8 : -8));
+            movePoints();
+            return;
+        }
         if (e.mods.isCommandDown())  zoom (w.deltaY > 0 ? 0.8 : 1.25, e.position.x);
         else if (e.mods.isAltDown()) bottom = juce::jlimit (24.0f, 84.0f, bottom + (w.deltaY > 0 ? 2.0f : -2.0f));
         else
@@ -261,11 +313,117 @@ private:
         return best;
     }
 
+    // A selects all or nothing, Tab switches point editing, like Blender.
+    bool keyPressed (const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::tabKey) { edit.triggerClick(); return true; }
+        if (! edit.getToggleState() || key.getKeyCode() != 'A') return false;
+        if (! selected.empty()) selected.clear();
+        else for (const auto& n : processor.take.notes)
+            for (int i : pointsOf (n)) selected.insert (i);
+        repaint();
+        return true;
+    }
+
+    // One point every 80 ms, plus both ends of the note.
+    std::vector<int> pointsOf (const Take::Note& n) const
+    {
+        const auto& take = processor.take;
+        const int first = take.edgeFrame (n, false), last = take.edgeFrame (n, true);
+        std::vector<int> points { first };
+        for (int i = first + 8; i < last - 3; i += 8)
+            if (take.pitch[(size_t) i] > 0.0f) points.push_back (i);
+        if (last > first) points.push_back (last);
+        return points;
+    }
+
+    juce::Point<float> pointAt (const Take::Note& n, int i) const
+    {
+        const auto& take = processor.take;
+        return { xOf (i * take.hop), yOf (take.pitch[(size_t) i] + take.shiftAt (n, i)) };
+    }
+
+    // Applies a weight per point to the line between points. Either scales values or adds to them.
+    template <typename Weight>
+    void spread (const Take::Note& n, std::vector<float>& values, Weight weight, bool scale, float amount = 0.0f) const
+    {
+        const auto points = pointsOf (n);
+        const int hop = processor.take.hop;
+        size_t k = 0;
+        for (int i = n.start / hop; i < juce::jmin ((int) values.size(), n.end / hop); ++i)
+        {
+            while (k + 1 < points.size() && i >= points[k + 1]) ++k;
+            const int a = points[k], b = points[juce::jmin (k + 1, points.size() - 1)];
+            const float t = b > a ? juce::jlimit (0.0f, 1.0f, (float) (i - a) / (float) (b - a)) : 0.0f;
+            const float w = weight (a) + t * (weight (b) - weight (a));
+            auto& v = values[(size_t) i];
+            v = scale ? v * w : juce::jlimit (-12.0f, 12.0f, v + amount * w);
+        }
+    }
+
+    void pointDown (const juce::MouseEvent& e)
+    {
+        if (e.mods.isMiddleButtonDown() || e.mods.isRightButtonDown()) return;
+        grabKeyboardFocus();
+        int hit = -1;
+        float nearest = 9.0f;
+        for (const auto& n : processor.take.notes)
+            for (int i : pointsOf (n))
+                if (const float d = pointAt (n, i).getDistanceFrom (e.position); d < nearest) { nearest = d; hit = i; }
+
+        if (hit < 0) { if (! e.mods.isShiftDown()) selected.clear(); }
+        else if (e.mods.isShiftDown() && selected.count (hit)) selected.erase (hit);
+        else
+        {
+            if (! e.mods.isShiftDown() && ! selected.count (hit)) selected.clear();
+            selected.insert (hit);
+            moving = true;
+            remembered = false;
+            moved = 0.0f;
+            startDraw = processor.take.draw;
+        }
+        repaint();
+    }
+
+    void pointDrag (const juce::MouseEvent& e)
+    {
+        if (moving)
+        {
+            moved = -(float) e.getDistanceFromDragStartY() / rowHeight();
+            if (moved != 0.0f && ! remembered) { remember(); remembered = true; }
+            movePoints();
+            return;
+        }
+        lasso = juce::Rectangle<float> (e.mouseDownPosition, e.position);
+        if (! e.mods.isShiftDown()) selected.clear();
+        for (const auto& n : processor.take.notes)
+            for (int i : pointsOf (n))
+                if (lasso.contains (pointAt (n, i))) selected.insert (i);
+        repaint();
+    }
+
+    void movePoints()
+    {
+        auto values = startDraw;
+        auto weight = [this] (int i)
+        {
+            if (selected.count (i)) return 1.0f;
+            int away = 100000;
+            for (int s : selected) away = juce::jmin (away, std::abs (s - i));
+            if (away >= radius) return 0.0f;
+            return 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * (float) away / (float) radius);
+        };
+        for (const auto& n : processor.take.notes)
+            spread (n, values, weight, false, moved);
+        processor.take.draw = values;
+        repaint();
+    }
+
     void changed() { processor.applyEdits(); repaint(); }
 
-    std::array<juce::TextButton*, 9> buttons()
+    std::array<juce::TextButton*, 10> buttons()
     {
-        return { &record, &snap, &undo, &reset, &clear, &zoomOut, &zoomIn, &showAll, &follow };
+        return { &record, &snap, &undo, &reset, &clear, &zoomOut, &zoomIn, &showAll, &follow, &edit };
     }
 
     double duration() const
@@ -285,7 +443,7 @@ private:
 
     void remember()
     {
-        history.push_back (processor.take.notes);
+        history.push_back ({ processor.take.notes, processor.take.draw });
         if (history.size() > 100) history.erase (history.begin());
     }
 
@@ -394,9 +552,15 @@ private:
     CastAMelodyProcessor& processor;
     juce::TextButton record { "Record take" }, snap { "Snap all" }, reset { "Reset notes" }, clear { "Delete take" },
                      undo { "Undo" }, zoomIn { "Zoom in" }, zoomOut { "Zoom out" }, showAll { "Show all" },
-                     follow { "Follow playhead" };
+                     follow { "Follow playhead" }, edit { "Edit points" };
     juce::ScrollBar bar { false };
-    std::vector<std::vector<Take::Note>> history;
+    std::vector<std::pair<std::vector<Take::Note>, std::vector<float>>> history;
+    std::set<int> selected;               // frames of the selected points
+    std::vector<float> startDraw;
+    juce::Rectangle<float> lasso;
+    bool moving = false;
+    int radius = 0;                       // proportional editing reach, in frames
+    float moved = 0.0f;
     double panSecond = 0.0;
     float panBottom = 48.0f;
     bool remembered = false;

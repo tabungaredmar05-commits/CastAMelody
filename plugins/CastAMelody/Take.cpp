@@ -40,7 +40,8 @@ float Take::shiftAt (const Note& n, int frame) const
         const float x = juce::jlimit (0.0f, 1.0f, (float) distance / reach);
         return 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * x);
     };
-    return n.offset + n.head * ease (frame - from) + n.tail * ease (to - frame);
+    const float drawn = frame >= 0 && frame < (int) draw.size() ? draw[(size_t) frame] : 0.0f;
+    return drawn + n.offset + n.head * ease (frame - from) + n.tail * ease (to - frame);
 }
 
 int Take::edgeFrame (const Note& n, bool atEnd) const
@@ -80,6 +81,7 @@ void Take::analyse()
     }
 
     const int count = (int) pitch.size();
+    draw.assign ((size_t) count, 0.0f);
     voiced.assign ((size_t) count, 0.0f);
     for (int i = 0; i < count; ++i) voiced[(size_t) i] = pitch[(size_t) i] > 0.0f ? 1.0f : 0.0f;
 

@@ -11,6 +11,7 @@ struct Take
     std::vector<Note> notes;
     std::vector<float> pitch;   // one value per hop, 0 = unvoiced
     std::vector<float> voiced;  // 1 where the take has a clear pitch (not a breath or consonant)
+    std::vector<float> draw;    // hand edits to the pitch line, semitones per hop
     double sampleRate = 0.0;
     juce::int64 start = 0;      // position on the project timeline
     int hop = 1;
