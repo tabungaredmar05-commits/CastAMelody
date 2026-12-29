@@ -4,7 +4,8 @@
 // A recorded take, the notes found in it, and the retuned copy that gets played.
 struct Take
 {
-    struct Note { int start, end; float pitch, offset; };   // samples, MIDI note, semitones
+    // Samples, MIDI note, semitones. head and tail bend the two ends of the note.
+    struct Note { int start, end; float pitch, offset, head = 0.0f, tail = 0.0f; };
 
     juce::AudioBuffer<float> original, rendered;
     std::vector<Note> notes;
@@ -13,6 +14,11 @@ struct Take
     double sampleRate = 0.0;
     juce::int64 start = 0;      // position on the project timeline
     int hop = 1;
+
+    // Total retuning of a note at one analysis frame.
+    float shiftAt (const Note&, int frame) const;
+    // First or last voiced frame of a note.
+    int edgeFrame (const Note&, bool atEnd) const;
 
     void analyse();
     void render();

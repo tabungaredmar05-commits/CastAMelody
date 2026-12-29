@@ -31,6 +31,26 @@ double detectPeriod (const std::vector<float>& frame, std::vector<float>& diff, 
     return 0.0;
 }
 
+float Take::shiftAt (const Note& n, int frame) const
+{
+    const int from = edgeFrame (n, false), to = edgeFrame (n, true);
+    const float reach = (float) juce::jlimit (1, 18, (to - from + 1) / 2);   // up to 180 ms
+    auto ease = [reach] (int distance)
+    {
+        const float x = juce::jlimit (0.0f, 1.0f, (float) distance / reach);
+        return 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * x);
+    };
+    return n.offset + n.head * ease (frame - from) + n.tail * ease (to - frame);
+}
+
+int Take::edgeFrame (const Note& n, bool atEnd) const
+{
+    const int first = n.start / hop, last = juce::jmin ((int) pitch.size(), n.end / hop) - 1;
+    for (int i = atEnd ? last : first; i >= first && i <= last; i += atEnd ? -1 : 1)
+        if (pitch[(size_t) i] > 0.0f) return i;
+    return first;
+}
+
 void Take::analyse()
 {
     const int length = original.getNumSamples();
@@ -85,6 +105,13 @@ void Take::analyse()
     for (int i = 0; i < count; ++i)
         pitch[(size_t) i] = raw[(size_t) i] > 0.0f ? median (raw, i, 2) : 0.0f;
 
+    for (int i = 0; i < count; ++i)
+    {
+        const float local = median (pitch, i, 8);
+        if (pitch[(size_t) i] > 0.0f && std::abs (pitch[(size_t) i] - local) > 3.5f)
+            pitch[(size_t) i] = local;
+    }
+
     for (int i = 1, last = 0; i < count; ++i)
         if (pitch[(size_t) i] > 0.0f)
         {
@@ -132,6 +159,15 @@ void Take::analyse()
     for (auto a : spans)
         if (a.to - a.from >= 9)
             notes.push_back ({ a.from * hop, juce::jmin (a.to * hop, length), typical (a), 0.0f });
+
+    // Drop the wild readings that consonants cause at the edges of notes.
+    for (const auto& n : notes)
+    {
+        const int first = n.start / hop, last = juce::jmin (count, n.end / hop);
+        for (int i = first; i < last; ++i)
+            if ((i - first < 12 || last - i <= 12) && std::abs (pitch[(size_t) i] - n.pitch) > 3.0f)
+                pitch[(size_t) i] = voiced[(size_t) i] = 0.0f;
+    }
 }
 
 // Pitch-synchronous overlap-add (TD-PSOLA). Shifts glide between notes, and
@@ -145,7 +181,7 @@ void Take::render()
     std::vector<float> shift ((size_t) count, 0.0f);
     for (const auto& n : notes)
         for (int i = n.start / hop; i < juce::jmin (count, n.end / hop + 1); ++i)
-            shift[(size_t) i] = n.offset;
+            shift[(size_t) i] = shiftAt (n, i);
 
     auto smooth = [count] (const std::vector<float>& v)   // about 50 ms
     {

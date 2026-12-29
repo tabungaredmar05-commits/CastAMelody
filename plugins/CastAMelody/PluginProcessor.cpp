@@ -284,11 +284,13 @@ void CastAMelodyProcessor::getStateInformation (juce::MemoryBlock& dest)
             offsets.writeInt (n.end);
             offsets.writeFloat (n.pitch);
             offsets.writeFloat (n.offset);
+            offsets.writeFloat (n.head);
+            offsets.writeFloat (n.tail);
         }
 
         juce::ValueTree saved ("Take");
         saved.setProperty ("audio", audio, nullptr);
-        saved.setProperty ("notes", offsets.getMemoryBlock(), nullptr);
+        saved.setProperty ("bends", offsets.getMemoryBlock(), nullptr);
         saved.setProperty ("start", take.start, nullptr);
         tree.appendChild (saved, nullptr);
     }
@@ -324,7 +326,8 @@ void CastAMelodyProcessor::setStateInformation (const void* data, int size)
         take.start = (juce::int64) saved["start"];
         take.analyse();
 
-        if (auto* stored = saved["notes"].getBinaryData())
+        const bool hasBends = saved.hasProperty ("bends");   // 0.4 saved no bends
+        if (auto* stored = saved[hasBends ? "bends" : "notes"].getBinaryData())
         {
             juce::MemoryInputStream in (*stored, false);
             take.notes.clear();
@@ -335,6 +338,7 @@ void CastAMelodyProcessor::setStateInformation (const void* data, int size)
                 n.end = in.readInt();
                 n.pitch = in.readFloat();
                 n.offset = in.readFloat();
+                if (hasBends) { n.head = in.readFloat(); n.tail = in.readFloat(); }
                 take.notes.push_back (n);
             }
         }

@@ -24,7 +24,7 @@ public:
         undo.onClick    = [this]
         {
             if (history.empty() || history.back().size() != processor.take.notes.size()) return;
-            for (size_t i = 0; i < history.back().size(); ++i) processor.take.notes[i].offset = history.back()[i];
+            processor.take.notes = history.back();
             history.pop_back();
             changed();
         };
@@ -45,7 +45,7 @@ public:
             repaint();
         };
         snap.onClick  = [this] { remember(); for (auto& n : processor.take.notes) n.offset = snapped (n.pitch) - n.pitch; changed(); };
-        reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = 0.0f; changed(); };
+        reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = n.head = n.tail = 0.0f; changed(); };
         clear.onClick = [this]   // two clicks, so a take is not lost by accident
         {
             if (clear.getButtonText() == "Delete take") { clear.setButtonText ("Click to confirm"); confirmTicks = 90; return; }
@@ -111,18 +111,26 @@ public:
                                 juce::Justification::left);
                 }
 
-                juce::Path curve;   // the pitch movement, shifted with its note
-                bool started = false;
-                for (int i = n.start / take.hop; i < n.end / take.hop && i < (int) take.pitch.size(); ++i)
-                {
-                    const juce::Point<float> pt (xOf (i * take.hop), yOf (take.pitch[(size_t) i] + n.offset));
-                    if (take.pitch[(size_t) i] <= 0.0f) continue;
-                    if (started) curve.lineTo (pt); else curve.startNewSubPath (pt);
-                    started = true;
-                }
-                g.setColour (casta::colours::text);
-                g.strokePath (curve, juce::PathStrokeType (1.5f));
             }
+
+            juce::Path curve;   // the pitch as it will sound, continuous across notes
+            std::vector<float> shift (take.pitch.size(), 0.0f);
+            for (const auto& n : take.notes)
+                for (int i = n.start / take.hop; i < juce::jmin ((int) shift.size(), n.end / take.hop + 1); ++i)
+                    shift[(size_t) i] = take.shiftAt (n, i);
+            int previous = -100;
+            for (int i = 0; i < (int) take.pitch.size(); ++i)
+            {
+                if (take.pitch[(size_t) i] <= 0.0f) continue;
+                const juce::Point<float> pt (xOf (i * take.hop), yOf (take.pitch[(size_t) i] + shift[(size_t) i]));
+                if (i - previous <= 9) curve.lineTo (pt); else curve.startNewSubPath (pt);
+                previous = i;
+            }
+            g.setColour (casta::colours::text);
+            g.strokePath (curve, juce::PathStrokeType (1.5f));
+            for (const auto& n : take.notes)
+                for (bool atEnd : { false, true })
+                    g.fillEllipse (juce::Rectangle<float> (8.0f, 8.0f).withCentre (dotOf (n, atEnd)));
 
             const auto position = processor.playPosition.load();
             if (position >= 0)
@@ -132,7 +140,7 @@ public:
             }
             g.setColour (grey);
             g.drawText (take.sampleRate == processor.getSampleRate()
-                            ? "Drag a note to retune it. Drag the background to move around."
+                            ? "Drag a note to retune it, or a dot to bend its end. Drag the background to move."
                             : "Sample rate changed: switch back or record again.",
                         (int) left + 4, getHeight() - 36, getWidth(), 16, juce::Justification::left);
         }
@@ -141,10 +149,24 @@ public:
     void mouseDown (const juce::MouseEvent& e) override
     {
         dragged = -1;
+        end = -1;
         panSecond = firstSecond;
         panBottom = bottom;
         if (processor.recording) return;
         const auto& notes = processor.take.notes;
+        float nearest = 9.0f;   // dots win over note bodies
+        for (int i = 0; i < (int) notes.size(); ++i)
+            for (bool atEnd : { false, true })
+                if (const float d = dotOf (notes[(size_t) i], atEnd).getDistanceFrom (e.position); d < nearest)
+                {
+                    nearest = d;
+                    dragged = i;
+                    end = atEnd ? 1 : 0;
+                    startOffset = atEnd ? notes[(size_t) i].tail : notes[(size_t) i].head;
+                    remembered = false;
+                }
+        if (dragged >= 0) return;
+
         for (int i = 0; i < (int) notes.size(); ++i)
             if (boxOf (notes[(size_t) i]).expanded (3.0f, 3.0f).contains (e.position))
             {
@@ -166,6 +188,11 @@ public:
             repaint();
             return;
         }
+        if (end >= 0)
+        {
+            bendEnd (e);
+            return;
+        }
         auto& n = processor.take.notes[(size_t) dragged];
         float target = n.pitch + startOffset - (float) e.getDistanceFromDragStartY() / rowHeight();
         if (! e.mods.isShiftDown()) target = std::round (target);
@@ -177,13 +204,20 @@ public:
 
     void mouseUp (const juce::MouseEvent& e) override
     {
-        if (dragged >= 0 && e.mouseWasDraggedSinceMouseDown()) processor.applyEdits();
+        if (dragged >= 0 && e.mouseWasDraggedSinceMouseDown())
+            processor.applyEdits();
     }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         mouseDown (e);
-        if (dragged >= 0) { remember(); processor.take.notes[(size_t) dragged].offset = 0.0f; changed(); }
+        if (dragged < 0) return;
+        remember();
+        auto& n = processor.take.notes[(size_t) dragged];
+        if (end == 0)      n.head = 0.0f;
+        else if (end == 1) n.tail = 0.0f;
+        else               n.offset = n.head = n.tail = 0.0f;
+        changed();
     }
 
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
@@ -251,10 +285,40 @@ private:
 
     void remember()
     {
-        std::vector<float> offsets;
-        for (const auto& n : processor.take.notes) offsets.push_back (n.offset);
-        history.push_back (std::move (offsets));
+        history.push_back (processor.take.notes);
         if (history.size() > 100) history.erase (history.begin());
+    }
+
+    juce::Point<float> dotOf (const Take::Note& n, bool atEnd) const
+    {
+        const auto& take = processor.take;
+        const int i = take.edgeFrame (n, atEnd);
+        return { xOf (i * take.hop), yOf (take.pitch[(size_t) i] + take.shiftAt (n, i)) };
+    }
+
+    // Drags one end of a pitch line. Near the neighbouring note's dot it snaps to the same pitch.
+    void bendEnd (const juce::MouseEvent& e)
+    {
+        if (e.getDistanceFromDragStartY() == 0) return;
+        if (! remembered) { remember(); remembered = true; }
+
+        auto& take = processor.take;
+        auto& n = take.notes[(size_t) dragged];
+        float wanted = startOffset - (float) e.getDistanceFromDragStartY() / rowHeight();
+
+        const int other = dragged + (end == 1 ? 1 : -1);
+        if (! e.mods.isShiftDown() && other >= 0 && other < (int) take.notes.size())
+        {
+            const auto& m = take.notes[(size_t) other];
+            const int gap = end == 1 ? m.start - n.end : n.start - m.end;
+            const int mine = take.edgeFrame (n, end == 1), theirs = take.edgeFrame (m, end == 0);
+            const float meet = take.pitch[(size_t) theirs] + take.shiftAt (m, theirs)
+                             - take.pitch[(size_t) mine] - n.offset;
+            if (gap < take.sampleRate * 0.3 && std::abs (wanted - meet) < 0.7f)
+                wanted = meet;
+        }
+        (end == 1 ? n.tail : n.head) = juce::jlimit (-12.0f, 12.0f, wanted);
+        repaint();
     }
 
     void scrollBarMoved (juce::ScrollBar*, double newStart) override
@@ -332,12 +396,12 @@ private:
                      undo { "Undo" }, zoomIn { "Zoom in" }, zoomOut { "Zoom out" }, showAll { "Show all" },
                      follow { "Follow playhead" };
     juce::ScrollBar bar { false };
-    std::vector<std::vector<float>> history;
+    std::vector<std::vector<Take::Note>> history;
     double panSecond = 0.0;
     float panBottom = 48.0f;
     bool remembered = false;
     std::array<float, size> sung {}, out {};
-    int head = 0, dragged = -1, confirmTicks = 0;
+    int head = 0, dragged = -1, end = -1, confirmTicks = 0;
     float bottom = 48.0f, startOffset = 0.0f;
     double firstSecond = 0.0, seconds = 8.0;
 };
