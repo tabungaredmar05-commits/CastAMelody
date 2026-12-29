@@ -23,6 +23,7 @@ public:
         follow.setToggleState (true, juce::dontSendNotification);
         follow.setColour (juce::TextButton::buttonOnColourId, orange);
         edit.setClickingTogglesState (true);
+        edit.setToggleState (true, juce::dontSendNotification);
         edit.setColour (juce::TextButton::buttonOnColourId, orange);
         edit.onClick = [this] { selected.clear(); radius = 0; repaint(); };
         setWantsKeyboardFocus (true);
