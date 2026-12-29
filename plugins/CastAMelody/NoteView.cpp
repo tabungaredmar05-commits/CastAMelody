@@ -1,6 +1,7 @@
 #include "PluginProcessor.h"
 #include "CastAUI.h"
 #include <set>
+#include <tuple>
 
 namespace
 {
@@ -29,8 +30,8 @@ public:
         setWantsKeyboardFocus (true);
         undo.onClick    = [this]
         {
-            if (history.empty() || history.back().first.size() != processor.take.notes.size()) return;
-            std::tie (processor.take.notes, processor.take.draw) = history.back();
+            if (history.empty() || std::get<0> (history.back()).size() != processor.take.notes.size()) return;
+            std::tie (processor.take.notes, processor.take.draw, processor.take.removed) = history.back();
             history.pop_back();
             changed();
         };
@@ -51,7 +52,7 @@ public:
             repaint();
         };
         snap.onClick  = [this] { remember(); const float amount = processor.state.getRawParameterValue ("amount")->load() / 100.0f; for (auto& n : processor.take.notes) n.offset = (snapped (n.pitch) - n.pitch) * amount; changed(); };
-        reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = n.head = n.tail = 0.0f; std::fill (processor.take.draw.begin(), processor.take.draw.end(), 0.0f); changed(); };
+        reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = n.head = n.tail = 0.0f; std::fill (processor.take.draw.begin(), processor.take.draw.end(), 0.0f); processor.take.removed.clear(); changed(); };
         clear.onClick = [this]   // two clicks, so a take is not lost by accident
         {
             if (clear.getButtonText() == "Delete take") { clear.setButtonText ("Click to confirm"); confirmTicks = 90; return; }
@@ -249,13 +250,10 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         mouseDown (e);
-        if (edit.getToggleState())   // puts the selected points back
+        if (edit.getToggleState())   // removes the selected dots
         {
-            if (! moving) return;
-            remember();
-            for (const auto& n : processor.take.notes)
-                spread (n, processor.take.draw, [this] (int i) { return selected.count (i) ? 0.0f : 1.0f; }, true);
-            changed();
+            if (moving) removeSelected();
+            moving = false;
             return;
         }
         if (dragged < 0) return;
@@ -333,7 +331,7 @@ private:
         const int first = take.edgeFrame (n, false), last = take.edgeFrame (n, true);
         std::vector<int> points { first };
         for (int i = first + 8; i < last - 3; i += 8)
-            if (take.pitch[(size_t) i] > 0.0f) points.push_back (i);
+            if (take.pitch[(size_t) i] > 0.0f && ! take.removed.count (i)) points.push_back (i);
         if (last > first) points.push_back (last);
         return points;
     }
@@ -420,6 +418,43 @@ private:
         repaint();
     }
 
+    // Deletes the selected dots and draws a straight line between the ones left.
+    // The first and last dot of each note stay.
+    void removeSelected()
+    {
+        auto& take = processor.take;
+        bool any = false;
+        for (const auto& n : take.notes)
+        {
+            const auto before = pointsOf (n);
+            for (size_t k = 1; k + 1 < before.size(); ++k)
+            {
+                if (! selected.count (before[k])) continue;
+                if (! any) remember();
+                any = true;
+
+                size_t from = k, to = k;   // nearest dots that are staying
+                while (from > 1 && (selected.count (before[from - 1]) || take.removed.count (before[from - 1]))) --from;
+                --from;
+                while (to + 2 < before.size() && selected.count (before[to + 1])) ++to;
+                ++to;
+
+                const int a = before[from], b = before[to];
+                const float ya = take.pitch[(size_t) a] + take.shiftAt (n, a);
+                const float yb = take.pitch[(size_t) b] + take.shiftAt (n, b);
+                for (int i = a + 1; i < b; ++i)
+                    if (take.pitch[(size_t) i] > 0.0f)
+                        take.draw[(size_t) i] += ya + (yb - ya) * (float) (i - a) / (float) (b - a)
+                                                 - (take.pitch[(size_t) i] + take.shiftAt (n, i));
+                for (size_t j = from + 1; j < to; ++j) take.removed.insert (before[j]);
+                k = to - 1;
+            }
+        }
+        if (! any) return;
+        selected.clear();
+        changed();
+    }
+
     void changed() { processor.applyEdits(); repaint(); }
 
     std::array<juce::TextButton*, 10> buttons()
@@ -444,7 +479,7 @@ private:
 
     void remember()
     {
-        history.push_back ({ processor.take.notes, processor.take.draw });
+        history.push_back ({ processor.take.notes, processor.take.draw, processor.take.removed });
         if (history.size() > 100) history.erase (history.begin());
     }
 
@@ -555,7 +590,7 @@ private:
                      undo { "Undo" }, zoomIn { "Zoom in" }, zoomOut { "Zoom out" }, showAll { "Show all" },
                      follow { "Follow playhead" }, edit { "Edit points" };
     juce::ScrollBar bar { false };
-    std::vector<std::pair<std::vector<Take::Note>, std::vector<float>>> history;
+    std::vector<std::tuple<std::vector<Take::Note>, std::vector<float>, std::set<int>>> history;
     std::set<int> selected;               // frames of the selected points
     std::vector<float> startDraw;
     juce::Rectangle<float> lasso;

@@ -1,5 +1,6 @@
 #pragma once
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <set>
 
 // A recorded take, the notes found in it, and the retuned copy that gets played.
 struct Take
@@ -12,6 +13,7 @@ struct Take
     std::vector<float> pitch;   // one value per hop, 0 = unvoiced
     std::vector<float> voiced;  // 1 where the take has a clear pitch (not a breath or consonant)
     std::vector<float> draw;    // hand edits to the pitch line, semitones per hop
+    std::set<int> removed;      // frames whose dots were deleted
     double sampleRate = 0.0;
     juce::int64 start = 0;      // position on the project timeline
     int hop = 1;

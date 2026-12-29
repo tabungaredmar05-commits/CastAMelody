@@ -82,6 +82,7 @@ void Take::analyse()
 
     const int count = (int) pitch.size();
     draw.assign ((size_t) count, 0.0f);
+    removed.clear();
     voiced.assign ((size_t) count, 0.0f);
     for (int i = 0; i < count; ++i) voiced[(size_t) i] = pitch[(size_t) i] > 0.0f ? 1.0f : 0.0f;
 
@@ -185,7 +186,7 @@ void Take::render()
     for (const auto& n : notes)
         for (int i = n.start / hop; i < juce::jmin (count, n.end / hop + 1); ++i)
         {
-            shift[(size_t) i] = shiftAt (n, i);
+            shift[(size_t) i] = shiftAt (n, i) - (i < (int) draw.size() ? draw[(size_t) i] : 0.0f);
             inNote[(size_t) i] = 1;
         }
 
@@ -218,7 +219,10 @@ void Take::render()
         }
         return out;
     };
-    const auto glide = smooth (shift, 6), amount = smooth (voiced, 2);
+    auto glide = smooth (shift, 6);
+    const auto amount = smooth (voiced, 2);
+    for (int i = 0; i < juce::jmin (count, (int) draw.size()); ++i)
+        glide[(size_t) i] += draw[(size_t) i];   // not smoothed
 
     auto at = [&] (const std::vector<float>& v, double sample)
     {

@@ -299,6 +299,9 @@ void CastAMelodyProcessor::getStateInformation (juce::MemoryBlock& dest)
         saved.setProperty ("audio", audio, nullptr);
         saved.setProperty ("bends", offsets.getMemoryBlock(), nullptr);
         saved.setProperty ("points", juce::MemoryBlock (take.draw.data(), take.draw.size() * sizeof (float)), nullptr);
+        juce::MemoryOutputStream gone;
+        for (int frame : take.removed) gone.writeInt (frame);
+        saved.setProperty ("removed", gone.getMemoryBlock(), nullptr);
         saved.setProperty ("start", take.start, nullptr);
         tree.appendChild (saved, nullptr);
     }
@@ -353,6 +356,11 @@ void CastAMelodyProcessor::setStateInformation (const void* data, int size)
         if (auto* points = saved["points"].getBinaryData())
             if (points->getSize() == take.draw.size() * sizeof (float))
                 points->copyTo (take.draw.data(), 0, points->getSize());
+        if (auto* gone = saved["removed"].getBinaryData())
+        {
+            juce::MemoryInputStream in (*gone, false);
+            while (! in.isExhausted()) take.removed.insert (in.readInt());
+        }
         applyEdits();
     }
 }
