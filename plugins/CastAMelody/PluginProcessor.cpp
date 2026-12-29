@@ -21,7 +21,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
         juce::NormalisableRange<float> (0.0f, 300.0f, 1.0f, 0.5f), 90.0f,
         juce::AudioParameterFloatAttributes().withLabel ("ms")));
     l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "amount", 1 }, "Amount",
-        juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 100.0f,
+        juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 75.0f,
         juce::AudioParameterFloatAttributes().withLabel ("%")));
     l.add (std::make_unique<juce::AudioParameterBool> (juce::ParameterID { "bypass", 1 }, "Bypass", false));
     return l;
@@ -47,7 +47,7 @@ void CastAMelodyProcessor::prepareToPlay (double sampleRate, int)
     writePos = decimCount = sinceAnalysis = fadeLeft = 0;
     delay = oldDelay = latency;
     period = sr / 200.0;
-    ratio = 1.0;  shift = 0.0;  decimSum = 0.0;  target = -1;  note = 0.0f;
+    ratio = 1.0;  shift = 0.0;  decimSum = 0.0;  target = -1;  note = centre = 0.0f;
     mix.reset (sr, 0.02);
     mix.setCurrentAndTargetValue (state.getRawParameterValue ("bypass")->load() > 0.5f ? 0.0f : 1.0f);
 }
@@ -71,20 +71,27 @@ void CastAMelodyProcessor::analyse()
 
         const int key = (int) state.getRawParameterValue ("key")->load();
         const int scale = (int) state.getRawParameterValue ("scale")->load();
+        // Follow slow movement only; jump straight to a clearly new note.
+        if (centre <= 0.0f || std::abs (note - centre) > 0.8f) centre = note;
+        else centre += (note - centre) * 0.033f;   // about 150 ms at one step per 5 ms
+
         int nearest = -1;
-        for (int n = (int) note - 3; n <= (int) note + 4; ++n)
-            if (inScale (n, key, scale) && (nearest < 0 || std::abs ((float) n - note) < std::abs ((float) nearest - note)))
+        for (int n = (int) centre - 3; n <= (int) centre + 4; ++n)
+            if (inScale (n, key, scale) && (nearest < 0 || std::abs ((float) n - centre) < std::abs ((float) nearest - centre)))
                 nearest = n;
 
         // Stay on the current note until another is clearly closer.
         if (target < 0 || ! inScale (target, key, scale)
-            || std::abs ((float) target - note) > std::abs ((float) nearest - note) + 0.2f)
+            || std::abs ((float) target - centre) > std::abs ((float) nearest - centre) + 0.2f)
             target = nearest;
 
-        wanted = (target - note) * state.getRawParameterValue ("amount")->load() / 100.0;
+        wanted = (target - centre) * state.getRawParameterValue ("amount")->load() / 100.0;
     }
     else
+    {
         target = -1;
+        centre = 0.0f;
+    }
 
     const double seconds = state.getRawParameterValue ("speed")->load() / 1000.0;
     const double step = 0.005;   // analysis interval

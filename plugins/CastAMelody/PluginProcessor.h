@@ -43,6 +43,7 @@ private:
     int latency = 529, writePos = 0, decim = 2, decimCount = 0, sinceAnalysis = 0;
     int fadeLeft = 0, fadeLength = 1, target = -1;
     float note = 0.0f;   // detected pitch, 0 if unvoiced
+    float centre = 0.0f; // slow average of the pitch, so vibrato is left alone
 
     juce::AudioBuffer<float> ring;
     std::vector<float> history, frame, diff;

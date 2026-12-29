@@ -50,7 +50,7 @@ public:
             else { processor.startRecording(); firstSecond = 0.0; }
             repaint();
         };
-        snap.onClick  = [this] { remember(); for (auto& n : processor.take.notes) n.offset = snapped (n.pitch) - n.pitch; changed(); };
+        snap.onClick  = [this] { remember(); const float amount = processor.state.getRawParameterValue ("amount")->load() / 100.0f; for (auto& n : processor.take.notes) n.offset = (snapped (n.pitch) - n.pitch) * amount; changed(); };
         reset.onClick = [this] { remember(); for (auto& n : processor.take.notes) n.offset = n.head = n.tail = 0.0f; std::fill (processor.take.draw.begin(), processor.take.draw.end(), 0.0f); changed(); };
         clear.onClick = [this]   // two clicks, so a take is not lost by accident
         {

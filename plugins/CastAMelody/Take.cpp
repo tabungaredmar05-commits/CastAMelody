@@ -181,22 +181,44 @@ void Take::render()
     if (count == 0) return;
 
     std::vector<float> shift ((size_t) count, 0.0f);
+    std::vector<char> inNote ((size_t) count, 0);
     for (const auto& n : notes)
         for (int i = n.start / hop; i < juce::jmin (count, n.end / hop + 1); ++i)
+        {
             shift[(size_t) i] = shiftAt (n, i);
+            inNote[(size_t) i] = 1;
+        }
 
-    auto smooth = [count] (const std::vector<float>& v)   // about 50 ms
+    // Carry the shift through gaps to the middle, so a note doesn't scoop in from zero.
+    for (int i = 0, previous = -1; i <= count; ++i)
+        if (i == count || inNote[(size_t) i])
+        {
+            for (int k = previous + 1; k < i; ++k)
+            {
+                const bool usePrevious = previous >= 0 && (i == count || k - previous <= i - k);
+                const int from = usePrevious ? previous : i;
+                if (from < count) shift[(size_t) k] = shift[(size_t) from];
+            }
+            previous = i;
+        }
+
+    auto smooth = [count] (const std::vector<float>& v, int reach)   // rounded (triangular) window
     {
         std::vector<float> out ((size_t) count);
         for (int i = 0; i < count; ++i)
         {
-            float sum = 0.0f;
-            for (int k = i - 2; k <= i + 2; ++k) sum += v[(size_t) juce::jlimit (0, count - 1, k)];
-            out[(size_t) i] = sum / 5.0f;
+            float sum = 0.0f, total = 0.0f;
+            for (int k = -reach; k <= reach; ++k)
+            {
+                const float w = (float) (reach + 1 - std::abs (k));
+                sum += w * v[(size_t) juce::jlimit (0, count - 1, i + k)];
+                total += w;
+            }
+            out[(size_t) i] = sum / total;
         }
         return out;
     };
-    const auto glide = smooth (shift), amount = smooth (voiced);
+    const auto glide = smooth (shift, 6), amount = smooth (voiced, 2);
 
     auto at = [&] (const std::vector<float>& v, double sample)
     {
@@ -215,7 +237,11 @@ void Take::render()
         float fallback = 57.0f;
         auto periodAt = [&] (int s)
         {
-            const float p = pitch[(size_t) juce::jlimit (0, count - 1, s / hop)];
+            const int i = juce::jlimit (0, count - 1, s / hop), j = juce::jmin (i + 1, count - 1);
+            float p = pitch[(size_t) i];
+            const float q = pitch[(size_t) j];
+            if (p > 0.0f && q > 0.0f && std::abs (q - p) < 1.0f)
+                p += (q - p) * juce::jlimit (0.0f, 1.0f, (float) s / (float) hop - (float) i);
             if (p > 0.0f) fallback = p;
             return sampleRate / (440.0 * std::pow (2.0, (fallback - 69.0) / 12.0));
         };
@@ -226,8 +252,29 @@ void Take::render()
         {
             const int period = (int) periodAt (pos), reach = marks.empty() ? period / 2 : period / 10;
             int best = juce::jmin (pos, length - 1);
-            for (int s = juce::jmax (0, pos - reach); s <= juce::jmin (length - 1, pos + reach); ++s)
-                if (level (s) > level (best)) best = s;
+            const int lo = juce::jmax (0, pos - reach), hi = juce::jmin (length - 1, pos + reach);
+            if (marks.empty())
+            {
+                for (int s = lo; s <= hi; ++s)
+                    if (level (s) > level (best)) best = s;
+            }
+            else   // later marks: the spot whose waveform best matches the previous period
+            {
+                const int previous = marks.back(), half = period / 2;
+                double bestScore = -2.0;
+                for (int s = lo; s <= hi; ++s)
+                {
+                    double dot = 0.0, a = 0.0, b = 0.0;
+                    for (int k = -half; k < half; ++k)
+                    {
+                        if (previous + k < 0 || s + k < 0 || previous + k >= length || s + k >= length) continue;
+                        const double x = level (previous + k), y = level (s + k);
+                        dot += x * y;  a += x * x;  b += y * y;
+                    }
+                    const double score = a > 0.0 && b > 0.0 ? dot / std::sqrt (a * b) : -1.0;
+                    if (score > bestScore) { bestScore = score; best = s; }
+                }
+            }
             marks.push_back (best);
             pos = juce::jmax (pos + period / 2, best + period);
         }
