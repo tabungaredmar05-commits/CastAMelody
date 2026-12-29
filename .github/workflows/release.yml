@@ -1,0 +1,49 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']        # e.g. v1.0.0
+  workflow_dispatch:    # manual test build, no release
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $version = "0.0.0"
+          if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') { $version = $Matches[1] }
+          cmake -B build -A x64 "-DCASTA_VERSION=$version"
+
+      - name: Build all plugins
+        run: cmake --build build --config Release --parallel
+
+      - name: Zip the VST3s
+        shell: pwsh
+        run: |
+          $plugins = @(Get-ChildItem build -Recurse -Directory -Filter *.vst3 |
+                       Where-Object { $_.Parent.FullName -like '*\Release\VST3' })
+          if ($plugins.Count -eq 0) { throw "No VST3 bundles found" }
+          New-Item -ItemType Directory dist | Out-Null
+          $plugins | ForEach-Object { Copy-Item $_.FullName dist -Recurse }
+          $name = "CastA-$($env:GITHUB_REF_NAME -replace '[\\/]', '-')-Windows-x64.zip"
+          Compress-Archive -Path dist\* -DestinationPath $name
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CastA-Windows
+          path: CastA-*.zip
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: CastA-*.zip
+          generate_release_notes: true
+          fail_on_unmatched_files: true
