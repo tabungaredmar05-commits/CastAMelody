@@ -9,6 +9,7 @@ struct Take
     juce::AudioBuffer<float> original, rendered;
     std::vector<Note> notes;
     std::vector<float> pitch;   // one value per hop, 0 = unvoiced
+    std::vector<float> voiced;  // 1 where the take has a clear pitch (not a breath or consonant)
     double sampleRate = 0.0;
     juce::int64 start = 0;      // position on the project timeline
     int hop = 1;

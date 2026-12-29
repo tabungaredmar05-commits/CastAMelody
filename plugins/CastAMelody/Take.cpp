@@ -59,77 +59,155 @@ void Take::analyse()
         pitch.push_back (period > 0.0 ? (float) (69.0 + 12.0 * std::log2 (rate / period / 440.0)) : 0.0f);
     }
 
-    // A note ends at silence, or when the pitch stays away from its average.
     const int count = (int) pitch.size();
+    voiced.assign ((size_t) count, 0.0f);
+    for (int i = 0; i < count; ++i) voiced[(size_t) i] = pitch[(size_t) i] > 0.0f ? 1.0f : 0.0f;
+
+    // Median of the voiced values within a few frames.
+    auto median = [] (const std::vector<float>& v, int centre, int reach)
+    {
+        std::vector<float> near;
+        for (int k = juce::jmax (0, centre - reach); k <= juce::jmin ((int) v.size() - 1, centre + reach); ++k)
+            if (v[(size_t) k] > 0.0f) near.push_back (v[(size_t) k]);
+        if (near.empty()) return 0.0f;
+        std::nth_element (near.begin(), near.begin() + (std::ptrdiff_t) (near.size() / 2), near.end());
+        return near[near.size() / 2];
+    };
+
+    // Clean up: undo octave mistakes, remove spikes, bridge tiny dropouts.
+    auto raw = pitch;
+    for (int i = 0; i < count; ++i)
+    {
+        auto& p = raw[(size_t) i];
+        const float local = median (pitch, i, 15);
+        if (p > 0.0f && std::abs (std::abs (p - local) - 12.0f) < 1.5f) p += p < local ? 12.0f : -12.0f;
+    }
+    for (int i = 0; i < count; ++i)
+        pitch[(size_t) i] = raw[(size_t) i] > 0.0f ? median (raw, i, 2) : 0.0f;
+
+    for (int i = 1, last = 0; i < count; ++i)
+        if (pitch[(size_t) i] > 0.0f)
+        {
+            const float from = pitch[(size_t) last], to = pitch[(size_t) i];
+            if (i - last > 1 && i - last <= 9 && from > 0.0f && std::abs (to - from) < 1.5f)
+                for (int k = last + 1; k < i; ++k)
+                    pitch[(size_t) k] = from + (to - from) * (float) (k - last) / (float) (i - last);
+            last = i;
+        }
+
+    // A new note starts only when the pitch moves and stays moved, so vibrato is left whole.
+    struct Span { int from, to; };
+    std::vector<Span> spans;
     for (int i = 0; i < count;)
     {
         if (pitch[(size_t) i] <= 0.0f) { ++i; continue; }
-        int j = i;
-        float total = 0.0f;
-        while (j < count && pitch[(size_t) j] > 0.0f)
+        int j = i, away = 0;
+        double total = 0.0;
+        for (; j < count && pitch[(size_t) j] > 0.0f; ++j)
         {
-            if (j - i >= 3 && j + 2 < count)
-            {
-                const float mean = total / (float) (j - i);
-                bool moved = true;
-                for (int k = j; k < j + 3; ++k)
-                    moved = moved && std::abs (pitch[(size_t) k] - mean) > 0.7f;
-                if (moved) break;
-            }
-            total += pitch[(size_t) j++];
+            const float smooth = median (pitch, j, 6);
+            away = j - i > 8 && std::abs (smooth - (float) (total / (j - i))) > 0.8f ? away + 1 : 0;
+            total += pitch[(size_t) j];
+            if (away >= 6) { j -= 5; break; }
         }
-        if (j - i >= 6)
-        {
-            std::vector<float> sorted (pitch.begin() + i, pitch.begin() + j);
-            std::sort (sorted.begin(), sorted.end());
-            notes.push_back ({ i * hop, juce::jmin (j * hop, length), sorted[sorted.size() / 2], 0.0f });
-        }
+        spans.push_back ({ i, j });
         i = j;
     }
+
+    // Fold short fragments into a neighbour of similar pitch.
+    auto typical = [&] (Span a) { return median (pitch, (a.from + a.to) / 2, (a.to - a.from) / 2); };
+    for (size_t i = 0; i < spans.size(); ++i)
+    {
+        const auto a = spans[i];
+        if (a.to - a.from >= 14) continue;
+        const bool before = i > 0 && a.from - spans[i - 1].to <= 9 && std::abs (typical (spans[i - 1]) - typical (a)) < 2.5f;
+        const bool after = i + 1 < spans.size() && spans[i + 1].from - a.to <= 9 && std::abs (typical (spans[i + 1]) - typical (a)) < 2.5f;
+        if (before)     spans[i - 1].to = a.to;
+        else if (after) spans[i + 1].from = a.from;
+        else continue;
+        spans.erase (spans.begin() + (std::ptrdiff_t) i);
+        --i;
+    }
+
+    for (auto a : spans)
+        if (a.to - a.from >= 9)
+            notes.push_back ({ a.from * hop, juce::jmin (a.to * hop, length), typical (a), 0.0f });
 }
 
-// Pitch-synchronous overlap-add (TD-PSOLA) on the notes that were moved.
+// Pitch-synchronous overlap-add (TD-PSOLA). Shifts glide between notes, and
+// breaths and consonants keep their original sound.
 void Take::render()
 {
     rendered.makeCopyOf (original);
-    const int length = original.getNumSamples();
-    const int fade = juce::roundToInt (sampleRate * 0.01);
+    const int length = original.getNumSamples(), count = (int) pitch.size();
+    if (count == 0) return;
 
+    std::vector<float> shift ((size_t) count, 0.0f);
     for (const auto& n : notes)
+        for (int i = n.start / hop; i < juce::jmin (count, n.end / hop + 1); ++i)
+            shift[(size_t) i] = n.offset;
+
+    auto smooth = [count] (const std::vector<float>& v)   // about 50 ms
     {
-        if (std::abs (n.offset) < 0.01f) continue;
-        const int size = n.end - n.start;
-        const double ratio = std::pow (2.0, n.offset / 12.0);
+        std::vector<float> out ((size_t) count);
+        for (int i = 0; i < count; ++i)
+        {
+            float sum = 0.0f;
+            for (int k = i - 2; k <= i + 2; ++k) sum += v[(size_t) juce::jlimit (0, count - 1, k)];
+            out[(size_t) i] = sum / 5.0f;
+        }
+        return out;
+    };
+    const auto glide = smooth (shift), amount = smooth (voiced);
+
+    auto at = [&] (const std::vector<float>& v, double sample)
+    {
+        const double x = juce::jlimit (0.0, (double) count - 1.0, sample / hop);
+        const int i = (int) x, j = juce::jmin (i + 1, count - 1);
+        return v[(size_t) i] + (float) (x - i) * (v[(size_t) j] - v[(size_t) i]);
+    };
+
+    for (int first = 0; first < count; ++first)
+    {
+        if (std::abs (glide[(size_t) first]) < 0.01f) continue;
+        int last = first;
+        while (last + 1 < count && std::abs (glide[(size_t) last + 1]) >= 0.01f) ++last;
+
+        const int begin = first * hop, end = juce::jmin (length, (last + 1) * hop), size = end - begin;
+        float fallback = 57.0f;
         auto periodAt = [&] (int s)
         {
-            const float p = pitch[(size_t) juce::jlimit (0, (int) pitch.size() - 1, s / hop)];
-            return sampleRate / (440.0 * std::pow (2.0, ((p > 0.0f ? p : n.pitch) - 69.0) / 12.0));
+            const float p = pitch[(size_t) juce::jlimit (0, count - 1, s / hop)];
+            if (p > 0.0f) fallback = p;
+            return sampleRate / (440.0 * std::pow (2.0, (fallback - 69.0) / 12.0));
         };
+        auto level = [&] (int s) { return original.getSample (0, s) + original.getSample (1, s); };
 
-        // One mark per period, snapped to the nearby waveform peak.
-        std::vector<int> marks;
-        for (int at = n.start; at < n.end;)
+        std::vector<int> marks;   // one per period, on the nearby waveform peak
+        for (int pos = begin; pos < end;)
         {
-            const int period = (int) periodAt (at), reach = marks.empty() ? period / 2 : period / 8;
-            int best = at;
-            for (int s = juce::jmax (0, at - reach); s <= juce::jmin (length - 1, at + reach); ++s)
-                if (original.getSample (0, s) > original.getSample (0, juce::jmin (best, length - 1))) best = s;
+            const int period = (int) periodAt (pos), reach = marks.empty() ? period / 2 : period / 10;
+            int best = juce::jmin (pos, length - 1);
+            for (int s = juce::jmax (0, pos - reach); s <= juce::jmin (length - 1, pos + reach); ++s)
+                if (level (s) > level (best)) best = s;
             marks.push_back (best);
-            at = best + juce::jmax (8, period);
+            pos = juce::jmax (pos + period / 2, best + period);
         }
+        if (size <= 0 || marks.empty()) { first = last; continue; }
 
         juce::AudioBuffer<float> out (2, size);
         std::vector<float> weight ((size_t) size, 0.0f);
         out.clear();
         size_t m = 0;
 
-        for (double at = marks.front(); at < n.end; at += periodAt ((int) at) / ratio)
+        for (double pos = marks.front(); pos < end;
+             pos += periodAt ((int) pos) / std::pow (2.0, at (glide, pos) / 12.0))
         {
-            while (m + 1 < marks.size() && std::abs (marks[m + 1] - at) <= std::abs (marks[m] - at)) ++m;
-            const int half = (int) periodAt (marks[m]);
+            while (m + 1 < marks.size() && std::abs (marks[m + 1] - pos) <= std::abs (marks[m] - pos)) ++m;
+            const int half = (int) periodAt (marks[m]), centre = juce::roundToInt (pos);
             for (int k = -half; k < half; ++k)
             {
-                const int to = (int) at + k - n.start, from = marks[m] + k;
+                const int to = centre + k - begin, from = marks[m] + k;
                 if (to < 0 || to >= size || from < 0 || from >= length) continue;
                 const float w = 0.5f + 0.5f * std::cos (juce::MathConstants<float>::pi * (float) k / (float) half);
                 weight[(size_t) to] += w;
@@ -138,16 +216,17 @@ void Take::render()
             }
         }
 
+        const int fade = juce::jmax (1, hop);
         for (int i = 0; i < size; ++i)
         {
-            const float blend = juce::jmin (1.0f, (float) juce::jmin (i, size - i) / (float) fade);
             if (weight[(size_t) i] < 0.05f) continue;
+            const float blend = juce::jmin (1.0f, (float) juce::jmin (i, size - i) / (float) fade) * at (amount, begin + i);
             for (int ch = 0; ch < 2; ++ch)
             {
-                const float dry = original.getSample (ch, n.start + i);
-                const float wet = out.getSample (ch, i) / weight[(size_t) i];
-                rendered.setSample (ch, n.start + i, dry + blend * (wet - dry));
+                const float dry = original.getSample (ch, begin + i);
+                rendered.setSample (ch, begin + i, dry + blend * (out.getSample (ch, i) / weight[(size_t) i] - dry));
             }
         }
+        first = last;
     }
 }

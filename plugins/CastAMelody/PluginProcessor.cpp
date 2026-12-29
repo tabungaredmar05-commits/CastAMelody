@@ -18,7 +18,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     l.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "key", 1 }, "Key", keys, 0));
     l.add (std::make_unique<juce::AudioParameterChoice> (juce::ParameterID { "scale", 1 }, "Scale", scales, 0));
     l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "speed", 1 }, "Retune time",
-        juce::NormalisableRange<float> (0.0f, 300.0f, 1.0f, 0.5f), 40.0f,
+        juce::NormalisableRange<float> (0.0f, 300.0f, 1.0f, 0.5f), 90.0f,
         juce::AudioParameterFloatAttributes().withLabel ("ms")));
     l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "amount", 1 }, "Amount",
         juce::NormalisableRange<float> (0.0f, 100.0f, 1.0f), 100.0f,
@@ -278,11 +278,17 @@ void CastAMelodyProcessor::getStateInformation (juce::MemoryBlock& dest)
         }
 
         juce::MemoryOutputStream offsets;
-        for (const auto& n : take.notes) offsets.writeFloat (n.offset);
+        for (const auto& n : take.notes)
+        {
+            offsets.writeInt (n.start);
+            offsets.writeInt (n.end);
+            offsets.writeFloat (n.pitch);
+            offsets.writeFloat (n.offset);
+        }
 
         juce::ValueTree saved ("Take");
         saved.setProperty ("audio", audio, nullptr);
-        saved.setProperty ("offsets", offsets.getMemoryBlock(), nullptr);
+        saved.setProperty ("notes", offsets.getMemoryBlock(), nullptr);
         saved.setProperty ("start", take.start, nullptr);
         tree.appendChild (saved, nullptr);
     }
@@ -318,10 +324,19 @@ void CastAMelodyProcessor::setStateInformation (const void* data, int size)
         take.start = (juce::int64) saved["start"];
         take.analyse();
 
-        if (auto* offsets = saved["offsets"].getBinaryData())
+        if (auto* stored = saved["notes"].getBinaryData())
         {
-            juce::MemoryInputStream in (*offsets, false);
-            for (auto& n : take.notes) n.offset = in.readFloat();
+            juce::MemoryInputStream in (*stored, false);
+            take.notes.clear();
+            while (! in.isExhausted())
+            {
+                Take::Note n;
+                n.start = in.readInt();
+                n.end = in.readInt();
+                n.pitch = in.readFloat();
+                n.offset = in.readFloat();
+                take.notes.push_back (n);
+            }
         }
         applyEdits();
     }
